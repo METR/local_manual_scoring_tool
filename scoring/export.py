@@ -6,7 +6,8 @@ submit, it is *rebuilt* on demand from each sample's history in
 ``history.jsonl``:
 
 - one ``score_log.jsonl`` per sample, under ``output_score_logs/<uuid>/``, with
-  one event per line (score events then invalidation events — see
+  one event per line (score events, invalidation events, then a finish event
+  when the scorer left closing notes — see
   :func:`scoring.store.score_log_lines`), and
 - the whole tree zipped to ``output_scores.zip`` at the samples root, ready for
   DB import.

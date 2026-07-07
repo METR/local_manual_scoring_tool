@@ -2,8 +2,8 @@
 
 The samples root holds ``history.jsonl`` — one line per sample, keyed by sample
 ``id`` (the sample dir name). A record holds the sample's working/UI state
-(``history``, ``stash``, ``finished_at``, ``timers``, ``invalidations``) plus an
-optional ``skipped`` flag. Everything else about a
+(``history``, ``stash``, ``finished_at``, ``finish_note``, ``timers``,
+``invalidations``) plus an optional ``skipped`` flag. Everything else about a
 sample's status is *derived* from this content (see :func:`derive_queue_status`),
 not stored — a sample the user hasn't touched has no record at all. Updates are
 read-modify-rewrite under a module lock.
@@ -30,7 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-from scoring.infra import MANUAL_SCORE_SCORER
+from scoring.infra import MANUAL_SCORE_SCORER, SCORING_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -54,13 +54,14 @@ EXISTING_METADATA_DISPLAY: tuple[tuple[str, str], ...] = (
 
 
 class ScoreFormData(TypedDict, total=False):
-    """Form-level view of a score — value, explanation, minutes.
+    """Form-level view of a score — bounds, evidence, minutes.
 
     Lives only in transit (form POST -> ``form_to_score_event``); never
     persisted. See :class:`ScoreEventScore` for the on-disk shape.
     """
 
-    value: float
+    score_lower: float
+    score_upper: float
     explanation: str
     minutes_to_score: float
 
@@ -103,6 +104,17 @@ class InvalidationRecord(TypedDict, total=False):
     invalidated_at: str
 
 
+class FinishNote(TypedDict):
+    """The scorer's optional closing free-form text, captured at "Done Scoring".
+
+    ``text`` is what they typed (uncertainties, feedback, anything that
+    couldn't be expressed as legible evidence); ``author`` is who finished.
+    """
+
+    text: str
+    author: str
+
+
 class TimerSnapshot(TypedDict, total=False):
     """Last known state of one stopwatch timer."""
 
@@ -122,6 +134,7 @@ class ScoreFile(TypedDict):
     - ``stash`` (optional): a single in-progress draft.
     - ``history``: append-only list of finalized scoring events.
     - ``finished_at`` (optional): ISO timestamp the user clicked "Done Scoring".
+    - ``finish_note`` (optional): the scorer's closing free-form text.
     - ``timers`` (optional): persisted stopwatch state.
     - ``invalidations`` (optional): list of score invalidations (by local event uuid).
     """
@@ -129,13 +142,14 @@ class ScoreFile(TypedDict):
     stash: NotRequired[SavedScore]
     history: list[SavedScore]
     finished_at: NotRequired[str]
+    finish_note: NotRequired[FinishNote]
     timers: NotRequired[TimerState]
     invalidations: NotRequired[list[InvalidationRecord]]
 
 
 # Keys of a record that belong to the ScoreFile (working/UI) view.
 _SCORE_KEYS: frozenset[str] = frozenset(
-    {"history", "stash", "finished_at", "timers", "invalidations"}
+    {"history", "stash", "finished_at", "finish_note", "timers", "invalidations"}
 )
 
 # Every key persisted in a record besides ``id``: the working/UI score view plus
@@ -377,17 +391,24 @@ def append_history(root: Path, uuid: str, entry: SavedScore, *, drop_stash: bool
     write_score_file(root, uuid, score_file)
 
 
-def set_finished(root: Path, uuid: str) -> None:
-    """Mark the sample "Done Scoring" by stamping ``finished_at`` on its record."""
+def set_finished(root: Path, uuid: str, note_text: str = "", author: str = "") -> None:
+    """Mark the sample "Done Scoring" by stamping ``finished_at`` on its record.
+
+    A non-empty ``note_text`` (the scorer's optional closing thoughts) is kept
+    as ``finish_note``.
+    """
     score_file: ScoreFile = load_score_file(root, uuid) or {"history": []}
     score_file["finished_at"] = now_iso()
+    if note_text:
+        score_file["finish_note"] = {"text": note_text, "author": author}
     write_score_file(root, uuid, score_file)
 
 
 def clear_finished(root: Path, uuid: str) -> None:
-    """Drop the ``finished_at`` stamp so the sample can be re-scored."""
+    """Drop the ``finished_at`` stamp (and any finish note) so the sample can be re-scored."""
     score_file: ScoreFile = load_score_file(root, uuid) or {"history": []}
     score_file.pop("finished_at", None)
+    score_file.pop("finish_note", None)
     write_score_file(root, uuid, score_file)
 
 
@@ -522,11 +543,38 @@ def build_invalidation_event(inv: InvalidationRecord) -> dict[str, Any]:
     }
 
 
+def build_finish_event(note: FinishNote) -> dict[str, Any]:
+    """Build a ``finish`` info event line carrying the scorer's closing note."""
+    return {
+        "event_type": "info",
+        "info_source": "manual_score_tool",
+        "info_data": {
+            "event": "finish",
+            "provenance": {
+                "author": note["author"],
+                "reason": "finish",
+                "metadata": {
+                    "scoring_version": SCORING_VERSION,
+                    "free_form_text": note["text"],
+                },
+            },
+        },
+    }
+
+
 def score_log_lines(score_file: ScoreFile) -> list[dict[str, Any]]:
-    """All score-log event lines for one sample: score events then invalidations."""
-    return [build_score_event(e) for e in score_file["history"]] + [
+    """All score-log event lines for one sample.
+
+    Score events, then invalidations, then — when the scorer left closing
+    free-form text — a finish info event carrying it.
+    """
+    lines = [build_score_event(e) for e in score_file["history"]] + [
         build_invalidation_event(inv) for inv in (score_file.get("invalidations") or [])
     ]
+    note = score_file.get("finish_note")
+    if note is not None:
+        lines.append(build_finish_event(note))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +665,10 @@ def queue_summary_fields(score_file: ScoreFile | None) -> dict[str, Any]:
     meta = score.get("metadata") or {}
     if "value" in score:
         out["score"] = score["value"]
+    if "score_lower" in meta:
+        out["score_lower"] = meta["score_lower"]
+    if "score_upper" in meta:
+        out["score_upper"] = meta["score_upper"]
     if "explanation" in score:
         out["explanation"] = score["explanation"]
     if "minutes_spent_scoring" in meta:

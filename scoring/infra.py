@@ -28,8 +28,9 @@ INFO_ROW = "manual_scorer"
 # Every ScoreEvent copies INFO_ROW under this metadata key.
 SCORER_NAME_METADATA_KEY = "scorer_name"
 
-# Versions the scoring payload format (not the package).
-SCORING_VERSION = "0.0.1"
+# Versions the scoring payload format (not the package): score_lower /
+# score_upper bounds in score.metadata, score.value as their midpoint.
+SCORING_VERSION = "0.2.0"
 
 
 # ---------------------------------------------------------------------------

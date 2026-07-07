@@ -4,7 +4,8 @@ There is no Hawk in this fork. A successful submit must:
 
 - build the ScoreEvent-shaped entry with the constant ``"manual_score"`` as
   ``scorer`` (the human's identity lives in ``score.metadata.author``), the
-  form's value/explanation at the top of ``score``, and
+  midpoint of the submitted score range at ``score.value`` and the evidence
+  text at ``score.explanation``, with score_lower / score_upper /
   ``minutes_spent_scoring`` + ``scoring_version`` + ``scored_at`` in
   ``score.metadata``; and
 - append that entry to the sample's ``history`` (in ``history.jsonl``).
@@ -22,6 +23,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from flask.testing import FlaskClient
 
 from scoring.store import history_path, load_score_file
@@ -29,7 +31,12 @@ from tests.conftest import SAMPLE_UUID, SCORER_EMAIL
 
 
 def _basic_form() -> dict[str, Any]:
-    return {"value": 0.7, "explanation": "looks good", "minutes_to_score": 12}
+    return {
+        "score_lower": 0.6,
+        "score_upper": 0.8,
+        "explanation": "looks good",
+        "minutes_to_score": 12,
+    }
 
 
 def test_submit_score_appends_history_entry(client: FlaskClient, samples_dir: Path) -> None:
@@ -45,13 +52,15 @@ def test_submit_score_appends_history_entry(client: FlaskClient, samples_dir: Pa
     assert entry["scorer"] == "manual_score"
 
     score = entry["score"]
-    assert score["value"] == 0.7
+    assert score["value"] == pytest.approx(0.7)  # midpoint of [0.6, 0.8]
     assert score["explanation"] == "looks good"
     assert score["answer"] is None
     assert score["history"] == []
 
     meta = score["metadata"]
     assert meta["author"] == SCORER_EMAIL
+    assert meta["score_lower"] == 0.6
+    assert meta["score_upper"] == 0.8
     assert meta["minutes_spent_scoring"] == 12
     assert isinstance(meta.get("scoring_version"), str)
     # scored_at is decision-time provenance kept in the local audit trail.
@@ -84,8 +93,9 @@ def test_submit_score_includes_saved_entry_in_response(client: FlaskClient) -> N
     # Both the ScoreEvent shape and the spread flat form view should be there
     # so the JS prior-scores panel + dedup can each read what they need.
     assert saved["scorer"] == "manual_score"
-    assert saved["score"]["value"] == 0.7
-    assert saved["value"] == 0.7
+    assert saved["score"]["value"] == pytest.approx(0.7)
+    assert saved["score_lower"] == 0.6
+    assert saved["score_upper"] == 0.8
     # The resolved local event uuid is exposed for the client to invalidate.
     assert saved["local_event_uuid"] == saved["score"]["metadata"]["local_event_uuid"]
 

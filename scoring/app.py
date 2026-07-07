@@ -112,20 +112,34 @@ def _parse_score_payload(
     Returns ``(ScoreFormData, None)`` on success or
     ``({}, (error_response, 400))`` on failure. Missing or empty fields are
     simply absent from the result; range violations short-circuit with a 400.
-    When ``require_complete`` is True, value/minutes/explanation must all be
-    present.
+    When ``require_complete`` is True, both bounds, minutes, and explanation
+    must all be present.
     """
     if not isinstance(data, dict):
         return {}, (jsonify(success=False, error="Invalid request"), 400)
 
     out: ScoreFormData = {}
-    raw_value = data.get("value")
-    if raw_value not in (None, ""):
-        value, err = _validate_bounded_float(raw_value, "value", 0.0, 1.0)
+    raw_lower = data.get("score_lower")
+    if raw_lower not in (None, ""):
+        lower, err = _validate_bounded_float(raw_lower, "score_lower", 0.0, 1.0)
         if err is not None:
             return {}, err
-        assert value is not None
-        out["value"] = value
+        assert lower is not None
+        out["score_lower"] = lower
+
+    raw_upper = data.get("score_upper")
+    if raw_upper not in (None, ""):
+        upper, err = _validate_bounded_float(raw_upper, "score_upper", 0.0, 1.0)
+        if err is not None:
+            return {}, err
+        assert upper is not None
+        out["score_upper"] = upper
+
+    if "score_lower" in out and "score_upper" in out and out["score_lower"] > out["score_upper"]:
+        return {}, (
+            jsonify(success=False, error="score_lower must not exceed score_upper"),
+            400,
+        )
 
     raw_minutes = data.get("minutes_to_score")
     if raw_minutes not in (None, ""):
@@ -140,8 +154,10 @@ def _parse_score_payload(
         out["explanation"] = explanation
 
     if require_complete:
-        if "value" not in out:
-            return {}, (jsonify(success=False, error="Missing value"), 400)
+        if "score_lower" not in out:
+            return {}, (jsonify(success=False, error="Missing score_lower"), 400)
+        if "score_upper" not in out:
+            return {}, (jsonify(success=False, error="Missing score_upper"), 400)
         if "minutes_to_score" not in out:
             return {}, (jsonify(success=False, error="Missing minutes_to_score"), 400)
         if "explanation" not in out:
@@ -159,12 +175,13 @@ def _form_to_score_event(
 ) -> SavedScore:
     """Convert the form payload into a ScoreEvent-shaped SavedScore.
 
-    Maps value/explanation to the ScoreEvent's top-level ``score.value`` /
-    ``score.explanation`` and minutes_to_score into
-    ``score.metadata.minutes_spent_scoring``. ``author``, ``scoring_version``,
-    and ``scored_at`` are always written into metadata so a single ScoreEvent
-    is self-describing without consulting any other row. A ``local_event_uuid``
-    (passed only on finalized submits) is written into metadata too.
+    Writes score_lower / score_upper / minutes_spent_scoring into
+    ``score.metadata`` and the evidence text into ``score.explanation``;
+    ``score.value`` is the bounds' midpoint (downstream consumers expect a
+    scalar there). ``author``, ``scoring_version``, and ``scored_at`` are
+    always written into metadata so a single ScoreEvent is self-describing
+    without consulting any other row. A ``local_event_uuid`` (passed only on
+    finalized submits) is written into metadata too.
 
     Missing fields are simply not written into metadata, so the same builder
     serves both the finalized submit and the all-optional stash path.
@@ -177,6 +194,10 @@ def _form_to_score_event(
     }
     if "minutes_to_score" in form:
         metadata["minutes_spent_scoring"] = form["minutes_to_score"]
+    if "score_lower" in form:
+        metadata["score_lower"] = form["score_lower"]
+    if "score_upper" in form:
+        metadata["score_upper"] = form["score_upper"]
     if local_event_uuid is not None:
         metadata["local_event_uuid"] = local_event_uuid
 
@@ -185,8 +206,8 @@ def _form_to_score_event(
         "history": [],
         "metadata": metadata,
     }
-    if "value" in form:
-        score["value"] = form["value"]
+    if "score_lower" in form and "score_upper" in form:
+        score["value"] = (form["score_lower"] + form["score_upper"]) / 2
     if "explanation" in form:
         score["explanation"] = form["explanation"]
 
@@ -210,8 +231,10 @@ def _score_event_to_form(saved: SavedScore | None) -> ScoreFormData | None:
     score = saved.get("score") or {}
     meta = score.get("metadata") or {}
     form: ScoreFormData = {}
-    if "value" in score:
-        form["value"] = score["value"]
+    if "score_lower" in meta:
+        form["score_lower"] = meta["score_lower"]
+    if "score_upper" in meta:
+        form["score_upper"] = meta["score_upper"]
     if "explanation" in score:
         form["explanation"] = score["explanation"]
     if "minutes_spent_scoring" in meta:
@@ -222,10 +245,10 @@ def _score_event_to_form(saved: SavedScore | None) -> ScoreFormData | None:
 def _saved_score_for_template(saved: SavedScore | None) -> dict[str, Any] | None:
     """Render a SavedScore for the template/JS by exposing a flat form view.
 
-    The template's pre-fill JS reads the flat value/explanation/minutes
-    fields. We attach them alongside the raw ScoreEvent payload so
-    client-side dedup + the "prior scores" panel can pull whichever they need,
-    plus the entry's ``local_event_uuid`` so the client can invalidate it.
+    The template's pre-fill JS reads the flat form fields. We attach them
+    alongside the raw ScoreEvent payload so client-side dedup + the "prior
+    scores" panel can pull whichever they need, plus the entry's
+    ``local_event_uuid`` so the client can invalidate it.
     """
     if saved is None:
         return None
@@ -409,10 +432,6 @@ def create_app(
             show_queue_progress=len(queue) > 1,
             current_idx=current_idx,
             initial_section=initial_section,
-            scoring_instructions_url=info["scoring_instructions_url"],
-            scoring_instructions_label=(
-                (info["task_name"].split("/")[-1] or "Task") + " scoring instructions"
-            ),
             stash=_saved_score_for_template(stash),
             most_invested_history=_saved_score_for_template(most_invested_history),
             history_entries=[_saved_score_for_template(e) for e in history_entries],
@@ -506,7 +525,14 @@ def create_app(
             if entry["uuid"] != uuid:
                 continue
             entry["status"] = status
-            for key in ("score", "explanation", "minutes_to_score", "has_stash"):
+            for key in (
+                "score",
+                "score_lower",
+                "score_upper",
+                "explanation",
+                "minutes_to_score",
+                "has_stash",
+            ):
                 if key in summary:
                     entry[key] = summary[key]  # type: ignore[literal-required]
                 else:
@@ -521,14 +547,18 @@ def create_app(
         )
         if err is not None:
             return err
-        # require_complete=True guarantees value and explanation are present,
-        # so the ScoreEvent payload built below has both.
-        assert (
-            "value" in form
-        ), "_parse_score_payload(require_complete=True) did not produce a complete form"
-        assert (
-            "explanation" in form
-        ), "_parse_score_payload(require_complete=True) did not produce a complete form"
+        # require_complete=True guarantees both bounds and the explanation are
+        # present, so the ScoreEvent payload built below has value (the
+        # midpoint) and explanation.
+        assert "score_lower" in form, (
+            "_parse_score_payload(require_complete=True) did not produce a complete form"
+        )
+        assert "score_upper" in form, (
+            "_parse_score_payload(require_complete=True) did not produce a complete form"
+        )
+        assert "explanation" in form, (
+            "_parse_score_payload(require_complete=True) did not produce a complete form"
+        )
 
         with lock:
             uuid = state["uuid"]
@@ -591,13 +621,26 @@ def create_app(
     def finish_sample() -> ResponseReturnValue:
         """Record a "Done Scoring This Sample" event for the current sample.
 
-        Saved locally in the sample's record; this marks the sample ``done`` so
-        navigation stops landing on it (re-surface with ``--include-done``).
+        Body (optional): ``{"free_form_text": "..."}`` — the scorer's closing
+        thoughts, kept on the sample's record as ``finish_note``. Saved
+        locally; this marks the sample ``done`` so navigation stops landing on
+        it (re-surface with ``--include-done``).
         """
+        data = request.get_json(silent=True)
+        if data is None:
+            # Empty body is a valid "no notes" finish; a body that failed to
+            # parse is not — accepting it would silently drop the note.
+            if request.data:
+                return jsonify(success=False, error="Invalid request"), 400
+            data = {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, error="body must be an object"), 400
+        free_form_text = str(data.get("free_form_text") or "").strip()
         with lock:
             uuid = state["uuid"]
             samples_dir = state["samples_dir"]
-        set_finished(samples_dir, uuid)
+            scorer_email = state["scorer_email"]
+        set_finished(samples_dir, uuid, note_text=free_form_text, author=scorer_email)
         with lock:
             sync_sample_state(uuid)
         return jsonify(success=True)
