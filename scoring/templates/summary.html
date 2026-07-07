@@ -332,7 +332,12 @@
                         {{ s.task_name }}
                         {% endif %}
                     </td>
-                    <td class="score">{{ s.score if s.score is defined and s.score is not none else '—' }}</td>
+                    <td class="score">
+                        {%- if s.score is defined and s.score is not none -%}
+                            {{ s.score }}
+                            {%- if s.score_lower is defined and s.score_upper is defined %} [{{ s.score_lower }}, {{ s.score_upper }}]{% endif -%}
+                        {%- else -%}—{%- endif -%}
+                    </td>
                     <td>{{ s.minutes_to_score if s.minutes_to_score is defined and s.minutes_to_score is not none else '—' }}</td>
                     <td class="status-{{ s.status }}">{{ s.status.replace("_", " ") }}</td>
                     <td class="date" title="{{ ts }}">{{ (ts[:10] ~ ' ' ~ ts[11:16]) if ts else '—' }}</td>

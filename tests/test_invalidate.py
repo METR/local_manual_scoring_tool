@@ -65,7 +65,12 @@ def test_scores_returns_invalidated_and_entry_uuids(client: FlaskClient, samples
     # Submit a real score so the sample has a history entry with a uuid.
     submit = client.post(
         "/api/submit-score",
-        json={"value": 0.7, "explanation": "looks good", "minutes_to_score": 12},
+        json={
+            "score_lower": 0.6,
+            "score_upper": 0.8,
+            "explanation": "looks good",
+            "minutes_to_score": 12,
+        },
     )
     assert submit.status_code == 200
     target = submit.get_json()["saved_entry"]["local_event_uuid"]

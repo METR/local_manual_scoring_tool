@@ -19,10 +19,12 @@ Key invariants (do not reintroduce what was stripped):
 - **Images are tarballs loaded on demand.** No `docker pull`. The tool reads a
   `docker save` tarball's `RepoTag` and `docker load`s it if not already present.
 - **Outputs:** all scoring + working/UI state (including per-sample score
-  `history` and `invalidations`) lives in `history.jsonl`. The export is
-  **generated on demand** by `local-manual-score export`: a per-sample
+  `history`, `invalidations`, and the optional `finish_note`) lives in
+  `history.jsonl`. The export is **generated on demand** by
+  `local-manual-score export`: a per-sample
   `output_score_logs/<uuid>/score_log.jsonl` event log (score events +
-  invalidation events) zipped to `output_scores.zip` — never written on submit,
+  invalidation events + a finish event when the scorer left closing notes)
+  zipped to `output_scores.zip` — never written on submit,
   never read back by the tool. There are no per-sample `_score.json` files and no
   `tracking.json` (collapsed into `history.jsonl`), and no flat `scores.jsonl`
   (replaced by the score-log zip).
@@ -39,19 +41,19 @@ Key invariants (do not reintroduce what was stripped):
 - `scoring/state.py` — TypedDicts for the shared `ScoringState` / `QueueEntry` /
   `SampleInfo`, plus `sample.json` loading (`load_sample_json`,
   `local_sample_info`). Recognized `sample.json` keys: `task` (or `task_name`),
-  `image`, and optionally `task_variant` / `project_dir` /
-  `scoring_instructions_url` (the task-specific scoring instructions doc URL). A
+  `image`, and optionally `task_variant` / `project_dir`. A
   sample's `uuid` is its dir name, not a `sample.json` field.
 - `scoring/store.py` — the on-disk JSONL store (see below). The working/UI view
   plus the persisted `skipped` flag over `history.jsonl` (status is derived via
   `derive_queue_status`), per-score `local_event_uuid` (`local_event_uuid_of`),
   invalidations (`add_invalidation`, `invalidated_local_uuids`), the pure
   score-log event builders (`build_score_event`, `build_invalidation_event`,
-  `score_log_lines`), and the read-only `iter_score_files` walker.
+  `build_finish_event`, `score_log_lines`), and the read-only
+  `iter_score_files` walker.
 - `scoring/export.py` — `export_score_logs(samples_dir)`: (re)builds a per-sample
-  `output_score_logs/<uuid>/score_log.jsonl` event log (score + invalidation
-  events) from `history.jsonl` and zips it to `output_scores.zip`. Backs
-  `local-manual-score export`.
+  `output_score_logs/<uuid>/score_log.jsonl` event log (score + invalidation +
+  finish-note events) from `history.jsonl` and zips it to `output_scores.zip`.
+  Backs `local-manual-score export`.
 - `scoring/infra.py` — Docker + image loading. `ensure_task_image` (read tag
   from tarball manifest, reuse-or-`docker load`), `start_container` (bind-mounts
   the sample's `project/`, forwards ports, installs `requirements.txt`),
@@ -74,15 +76,19 @@ JSONL / state files at the samples root:
 - `output_score_logs/<uuid>/score_log.jsonl` + `output_scores.zip` — the export,
   **generated on demand** by `local-manual-score export` (never written on
   submit, never read back). One JSON event per line: `event_type:"score"` events
-  (carrying `score.metadata.local_event_uuid`) and `event_type:"info"` /
-  `info_source:"event_invalidation"` events (carrying `local_target_event_uuid`,
-  with `target_event_uuid` left null for the DB importer to resolve). The whole
-  `output_score_logs/` tree is zipped to `output_scores.zip`.
+  (carrying `score.metadata.score_lower` / `score_upper` — `score.value` is
+  their midpoint — and `score.metadata.local_event_uuid`),
+  `event_type:"info"` / `info_source:"event_invalidation"` events (carrying
+  `local_target_event_uuid`, with `target_event_uuid` left null for the DB
+  importer to resolve), and — when the scorer left closing notes — an
+  `event_type:"info"` / `info_source:"manual_score_tool"` finish event carrying
+  the `free_form_text`. The whole `output_score_logs/` tree is zipped to
+  `output_scores.zip`.
 - `history.jsonl` — one line per sample (keyed by `id`), holding the persisted
   `skipped` flag plus the working/UI subset (`history`, `stash`, `finished_at`,
-  `timers`, `invalidations`). Each finalized `history` entry carries
-  a `score.metadata.local_event_uuid`; `invalidations` records which of those the
-  user invalidated (`local_target_event_uuid`, `author`, `reason`,
+  `finish_note`, `timers`, `invalidations`). Each finalized `history` entry
+  carries a `score.metadata.local_event_uuid`; `invalidations` records which of
+  those the user invalidated (`local_target_event_uuid`, `author`, `reason`,
   `invalidated_at`). Status is derived from this content, not stored.
   Read-modify-rewrite under a module lock.
 

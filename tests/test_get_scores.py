@@ -13,10 +13,12 @@ from tests.conftest import SCORER_EMAIL
 
 
 def _submit(client: FlaskClient, value: float, minutes: int, explanation: str) -> None:
+    # A degenerate [value, value] range makes score.value == value.
     resp = client.post(
         "/api/submit-score",
         json={
-            "value": value,
+            "score_lower": value,
+            "score_upper": value,
             "explanation": explanation,
             "minutes_to_score": minutes,
         },

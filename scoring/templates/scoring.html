@@ -915,37 +915,6 @@
         </div>
         {% endif %}
 
-        <div class="section">
-            <p>
-                <a
-                    href="https://docs.google.com/document/d/1fnBool4gRLL8kNds-ZF1YpP5xiHbQOn-uA-2NIkRz_8/edit?tab=t.0"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    >General Scoring Instructions</a
-                >
-            </p>
-        </div>
-
-        {# Task-specific scoring instructions: an external doc per task, taken from
-           the sample's sample.json `scoring_instructions_url` field. #}
-        <div class="section">
-            <strong>Task Specific Scoring Instructions</strong>
-            {% if scoring_instructions_url %}
-            <ul style="margin: 6px 0 0 0; padding-left: 18px;">
-                <li>
-                    <a href="{{ scoring_instructions_url }}" target="_blank" rel="noopener noreferrer">
-                        {{ scoring_instructions_label }}
-                    </a>
-                </li>
-            </ul>
-            {% else %}
-            <p style="margin: 6px 0 0 0; color: #6b7280;">
-                No task-specific instructions for this sample. Add a
-                <code>scoring_instructions_url</code> field to its <code>sample.json</code>.
-            </p>
-            {% endif %}
-        </div>
-
         {% if not finish_recorded %}
         <div class="stash-info" id="stash-info-banner" {% if not has_stash %}style="display: none" {% endif %}>
             <span class="stash-text">
@@ -995,19 +964,33 @@
                 <div class="score-group">
                     <div class="score-group-row">
                         <div class="field">
-                            <label>Score (0.0 - 1.0)</label>
+                            <label>Score lower (0.0 - 1.0)</label>
                             <input
                                 type="number"
-                                data-field="value"
+                                data-field="score_lower"
                                 min="0"
                                 max="1"
                                 step="0.01"
                                 placeholder="0.0"
+                                title="The lowest score not ruled out by the evidence observed so far"
                                 required
                             />
                         </div>
                         <div class="field">
-                            <label>Minutes to score</label>
+                            <label>Score upper (0.0 - 1.0)</label>
+                            <input
+                                type="number"
+                                data-field="score_upper"
+                                min="0"
+                                max="1"
+                                step="0.01"
+                                placeholder="1.0"
+                                title="The highest score not ruled out by the evidence observed so far"
+                                required
+                            />
+                        </div>
+                        <div class="field">
+                            <label>Minutes spent scoring</label>
                             <input
                                 type="number"
                                 data-field="minutes_to_score"
@@ -1023,11 +1006,11 @@
                         </div>
                     </div>
                     <div class="field explanation-field">
-                        <label>Explanation</label>
+                        <label>Evidence</label>
                         <textarea
                             data-field="explanation"
                             required
-                            placeholder="Explain why you gave this score..."
+                            placeholder="Describe the evidence you have observed so far, and any comments on it..."
                         ></textarea>
                     </div>
                 </div>
@@ -1111,6 +1094,36 @@
             </div>
         </aside>
         <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+        {# Finish dialog. Gates "Done Scoring": offers an optional free-form
+           text box for thoughts that couldn't be expressed as legible
+           evidence; Confirm POSTs /api/finish with the text. #}
+        <dialog id="finish-dialog" aria-labelledby="finish-dialog-title" style="max-width: 540px">
+            <h2 id="finish-dialog-title" style="margin: 0 0 8px; font-size: 1.15em">
+                Done scoring this sample
+            </h2>
+            <label for="finish-free-form" style="margin-top: 8px; font-size: 0.9em; color: #1c3d5a">
+                Additional thoughts (optional)
+            </label>
+            <ul style="color: #444; font-size: 0.85em; margin: 4px 0 0; padding-left: 20px">
+                <li>Any thoughts on the output that you would like to express but couldn't be expressed as legible evidence</li>
+                <li>Biggest uncertainties in scoring</li>
+                <li>Any notable properties of the solution</li>
+                <li>Feedback on rubrics, infra, or scoring process</li>
+            </ul>
+            <textarea
+                id="finish-free-form"
+                rows="5"
+                placeholder="Optional..."
+                style="width: 100%; min-height: 0; margin: 6px 0 16px; font-size: 0.9em"
+            ></textarea>
+            <div class="actions">
+                <button type="button" onclick="closeFinishDialog()">Cancel</button>
+                <button type="button" class="primary" id="finish-confirm" onclick="confirmFinish()">
+                    Confirm &amp; Finish
+                </button>
+            </div>
+        </dialog>
 
         <div class="bottom-row">
             <div class="section bottom-section" id="container-section">
@@ -1258,9 +1271,9 @@
             // resubmit with lower minutes still warns.
             let priorMaxMinutes = {{ prior_max_minutes | tojson }};
             // Clearing behavior after a successful submit. Values:
-            // "none" (keep fields), "text" (clear explanation only), "scores"
-            // (clear value + minutes, keep explanation), "all" (clear value +
-            // minutes + explanation). Comes from config.json via
+            // "none" (keep fields), "text" (clear evidence only), "scores"
+            // (clear bounds + minutes, keep evidence), "all" (clear every
+            // field). Comes from config.json via
             // `manual-score config set clear_on_submit <mode>`.
             const CLEAR_ON_SUBMIT = {{ clear_on_submit | tojson }};
 
@@ -1279,10 +1292,10 @@
             // Initial pre-fill: in-progress stash wins over the
             // most-invested submitted history entry (mirrors the
             // precedence noted in the stash banner). Either source has
-            // the same flat form shape (value/minutes_to_score/explanation).
+            // the same flat form shape.
             const initialPrefill = currentStash || mostInvestedHistory;
             if (initialPrefill) {
-                ["value", "minutes_to_score", "explanation"].forEach(f => {
+                ["score_lower", "score_upper", "minutes_to_score", "explanation"].forEach(f => {
                     if (initialPrefill[f] === undefined) return;
                     const el = fieldEl(f);
                     if (el) el.value = String(initialPrefill[f]);
@@ -1417,7 +1430,7 @@
             // — the server enforces the same rule and would return 400; we
             // front-run it to avoid the round-trip and surface the reason
             // in the button's tooltip instead.
-            const TRACKED_INPUT_FIELDS = ["value", "minutes_to_score", "explanation"];
+            const TRACKED_INPUT_FIELDS = ["score_lower", "score_upper", "minutes_to_score", "explanation"];
             let submitListenersWired = false;
 
             function snapshotForm() {
@@ -1430,8 +1443,8 @@
             }
 
             // Clearing applied after a successful submit. "text" blanks just
-            // the explanation textarea; "scores" blanks the value and minutes
-            // inputs but keeps the explanation; "all" blanks every tracked
+            // the evidence textarea; "scores" blanks the bound and minutes
+            // inputs but keeps the evidence; "all" blanks every tracked
             // input. Synthetic input events refresh the button-sync listeners
             // that watch the fields. Returns true if any field was actually
             // mutated so the caller can decide whether to refresh dependent
@@ -1439,7 +1452,7 @@
             function applyClearOnSubmit() {
                 const FIELDS_BY_MODE = {
                     all: TRACKED_INPUT_FIELDS,
-                    scores: ["value", "minutes_to_score"],
+                    scores: ["score_lower", "score_upper", "minutes_to_score"],
                     text: ["explanation"],
                 };
                 const fields = FIELDS_BY_MODE[CLEAR_ON_SUBMIT];
@@ -1456,20 +1469,17 @@
             }
 
             // Flat form payload in the same shape as a server history entry
-            // (numbers for numeric fields, trimmed strings for explanations,
+            // (numbers for numeric fields, trimmed strings for evidence,
             // missing keys for empty fields). Used for the dedup comparison.
             function collectFormForCompare() {
                 const data = {};
-                const vEl = fieldEl("value");
-                if (vEl && vEl.value !== "") {
-                    const n = parseFloat(vEl.value);
-                    if (!isNaN(n)) data.value = n;
-                }
-                const mEl = fieldEl("minutes_to_score");
-                if (mEl && mEl.value !== "") {
-                    const n = parseFloat(mEl.value);
-                    if (!isNaN(n)) data.minutes_to_score = n;
-                }
+                ["score_lower", "score_upper", "minutes_to_score"].forEach(f => {
+                    const el = fieldEl(f);
+                    if (el && el.value !== "") {
+                        const n = parseFloat(el.value);
+                        if (!isNaN(n)) data[f] = n;
+                    }
+                });
                 const eEl = fieldEl("explanation");
                 if (eEl) {
                     const t = eEl.value.trim();
@@ -1500,31 +1510,44 @@
             // disabled state.
             function submitDisabledReasons() {
                 const reasons = [];
-                const valueEl = fieldEl("value");
+                const lowerEl = fieldEl("score_lower");
+                const upperEl = fieldEl("score_upper");
                 const minEl = fieldEl("minutes_to_score");
                 const expEl = fieldEl("explanation");
-                const rawValue = valueEl ? valueEl.value.trim() : "";
+                const rawLower = lowerEl ? lowerEl.value.trim() : "";
+                const rawUpper = upperEl ? upperEl.value.trim() : "";
                 const rawMinutes = minEl ? minEl.value.trim() : "";
                 const rawExp = expEl ? expEl.value.trim() : "";
-                const valueNum = parseFloat(rawValue);
-                const hasValue = rawValue !== "" && !isNaN(valueNum) && valueNum >= 0 && valueNum <= 1;
+                const lowerNum = parseFloat(rawLower);
+                const hasLower = rawLower !== "" && !isNaN(lowerNum) && lowerNum >= 0 && lowerNum <= 1;
+                const upperNum = parseFloat(rawUpper);
+                const hasUpper = rawUpper !== "" && !isNaN(upperNum) && upperNum >= 0 && upperNum <= 1;
                 const minNum = parseFloat(rawMinutes);
                 const hasMinutes = rawMinutes !== "" && !isNaN(minNum) && minNum >= 0;
                 const hasExp = rawExp !== "";
-                if (rawValue !== "" && !hasValue) {
-                    reasons.push("Score must be a number between 0 and 1");
+                if (rawLower !== "" && !hasLower) {
+                    reasons.push("Score lower must be a number between 0 and 1");
+                }
+                if (rawUpper !== "" && !hasUpper) {
+                    reasons.push("Score upper must be a number between 0 and 1");
+                }
+                if (hasLower && hasUpper && lowerNum > upperNum) {
+                    reasons.push("Score lower must not exceed score upper");
                 }
                 if (rawMinutes !== "" && !hasMinutes) {
-                    reasons.push("Minutes to score must be a non-negative number");
+                    reasons.push("Minutes spent scoring must be a non-negative number");
                 }
-                if (!hasValue) {
-                    reasons.push("Score is required");
+                if (!hasLower) {
+                    reasons.push("Score lower is required");
+                }
+                if (!hasUpper) {
+                    reasons.push("Score upper is required");
                 }
                 if (!hasMinutes) {
-                    reasons.push("Minutes to score is required");
+                    reasons.push("Minutes spent scoring is required");
                 }
                 if (!hasExp) {
-                    reasons.push("Explanation is required");
+                    reasons.push("Evidence is required");
                 }
                 if (formMatchesAnyHistory()) {
                     reasons.push("These exact values were already submitted — edit a field to submit again.");
@@ -1927,7 +1950,7 @@
 
             function collectForm() {
                 const body = {};
-                ["value", "minutes_to_score"].forEach(f => {
+                ["score_lower", "score_upper", "minutes_to_score"].forEach(f => {
                     const el = fieldEl(f);
                     if (el && el.value !== "") body[f] = parseFloat(el.value);
                 });
@@ -1971,6 +1994,8 @@
                 const meta = score.metadata || {};
                 return {
                     value: "value" in score ? score.value : entry.value,
+                    lower: "score_lower" in meta ? meta.score_lower : entry.score_lower,
+                    upper: "score_upper" in meta ? meta.score_upper : entry.score_upper,
                     minutes: "minutes_spent_scoring" in meta
                         ? meta.minutes_spent_scoring
                         : entry.minutes_to_score,
@@ -2000,11 +2025,15 @@
                 const header = document.createElement("div");
                 header.className = "ps-header";
                 const valueEl = document.createElement("span");
-                if (typeof v.value !== "number") {
+                const hasRange = typeof v.lower === "number" && typeof v.upper === "number";
+                if (!hasRange && typeof v.value !== "number") {
                     valueEl.textContent = "⚠ missing value";
                     valueEl.style.color = "#991b1b";
                 } else {
-                    valueEl.textContent = v.value
+                    const label = hasRange
+                        ? "[" + v.lower + ", " + v.upper + "]"
+                        : String(v.value);
+                    valueEl.textContent = label
                         + (typeof v.minutes === "number" ? " " + v.minutes + "m" : "");
                 }
                 const badge = document.createElement("span");
@@ -2259,33 +2288,49 @@
                 }
             }
 
-            async function finishSample() {
+            // The finish button opens the finish dialog (optional free-form
+            // notes); Confirm POSTs /api/finish with the text.
+            function finishSample() {
                 const btn = document.getElementById("finish-btn");
                 if (!btn || btn.disabled) return;
-                if (!confirm("Mark this sample as done scoring?")) return;
-                btn.disabled = true;
-                const originalLabel = btn.textContent;
-                btn.textContent = "Sending...";
+                document.getElementById("finish-dialog").showModal();
+            }
+
+            function closeFinishDialog() {
+                document.getElementById("finish-dialog").close();
+            }
+
+            async function confirmFinish() {
+                const confirmBtn = document.getElementById("finish-confirm");
+                if (confirmBtn.disabled) return;
+                confirmBtn.disabled = true;
+                const originalLabel = confirmBtn.textContent;
+                confirmBtn.textContent = "Sending...";
+                const restoreBtn = () => {
+                    confirmBtn.disabled = false;
+                    confirmBtn.textContent = originalLabel;
+                };
                 try {
-                    const resp = await fetch("/api/finish", { method: "POST" });
+                    const freeForm = document.getElementById("finish-free-form").value.trim();
+                    const resp = await fetch("/api/finish", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(freeForm ? { free_form_text: freeForm } : {}),
+                    });
                     const data = await resp.json();
                     if (resp.ok && data.success) {
+                        closeFinishDialog();
                         showToast("success", "Marked as done scoring");
-                        btn.textContent = "Done Scoring Sample ✓";
                         // Reload so the section collapses to the "finished"
                         // message and the form contents disappear.
                         window.location.reload();
-                        // Keep disabled — append-only InfoEvent, no value in
-                        // letting the user re-click.
                     } else {
                         showToast("error", data.error || "Finish failed");
-                        btn.disabled = false;
-                        btn.textContent = originalLabel;
+                        restoreBtn();
                     }
                 } catch (err) {
                     showToast("error", "Finish failed: " + (err && err.message ? err.message : err));
-                    btn.disabled = false;
-                    btn.textContent = originalLabel;
+                    restoreBtn();
                 }
             }
 
@@ -2296,12 +2341,22 @@
                 e.preventDefault();
                 const btn = document.getElementById("submit-btn");
 
-                const scoreInput = fieldEl("value");
+                const lowerInput = fieldEl("score_lower");
+                const upperInput = fieldEl("score_upper");
                 const explanationInput = fieldEl("explanation");
-                const value = parseFloat(scoreInput && scoreInput.value);
+                const lower = parseFloat(lowerInput && lowerInput.value);
+                const upper = parseFloat(upperInput && upperInput.value);
 
-                if (isNaN(value) || !scoreInput || scoreInput.value === "") {
-                    if (scoreInput) scoreInput.focus();
+                if (isNaN(lower) || !lowerInput || lowerInput.value === "") {
+                    if (lowerInput) lowerInput.focus();
+                    return;
+                }
+                if (isNaN(upper) || !upperInput || upperInput.value === "") {
+                    if (upperInput) upperInput.focus();
+                    return;
+                }
+                if (lower > upper) {
+                    if (lowerInput) lowerInput.focus();
                     return;
                 }
                 if (!explanationInput || !explanationInput.value.trim()) {
